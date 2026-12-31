@@ -24,7 +24,7 @@ export const firebaseConfig = {
  * - false: WebRTC P2P 직접 전송만 사용 (완전 무료, 서버 저장 없음)
  * - true: '클라우드(Storage)로 보내기' 토글 표시 (상대가 오프라인이거나 iPad 백그라운드 전환 대비)
  */
-export const ENABLE_STORAGE_FALLBACK = false;
+export const ENABLE_STORAGE_FALLBACK = true;
 
 /**
  * 클라우드 모드 파일 최대 용량 (MB) - Storage 사용 시 과금 방지용
