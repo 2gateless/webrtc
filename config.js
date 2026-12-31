@@ -10,13 +10,14 @@
  */
 
 export const firebaseConfig = {
-  apiKey: "YOUR_API_KEY",
-  authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
-  projectId: "YOUR_PROJECT_ID",
-  storageBucket: "YOUR_PROJECT_ID.firebasestorage.app",
-  messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
-  appId: "YOUR_APP_ID",
-};
+  apiKey: "AIzaSyCv6BbkOjswpp1kdJX16Zjf_uZaLC44pVw",
+  authDomain: "webrtc-411e7.firebaseapp.com",
+  projectId: "webrtc-411e7",
+  storageBucket: "webrtc-411e7.firebasestorage.app",
+  messagingSenderId: "461858922180",
+  appId: "1:461858922180:web:c721de9f7c8c1c7b31b391",
+  measurementId: "G-VWGTDNYY4J"
+ };
 
 /**
  * 선택 모드: Firebase Storage 클라우드 전송 활성화 여부
