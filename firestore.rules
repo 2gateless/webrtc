@@ -1,0 +1,279 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model / 가정된 데이터 모델
+// ===============================================================
+//
+// Personal P2P file sharing PWA where all devices belong to the
+// same authenticated Google account. All data is strictly scoped
+// under /users/{uid}.
+// 동일 Google 계정으로 로그인한 본인 기기끼리 P2P 파일 공유를 수행하는
+// PWA용 보안 규칙입니다. 모든 데이터는 /users/{uid} 아래로 격리됩니다.
+//
+// Collection: /users/{uid}/devices/{deviceId}
+// Document ID: deviceId (string, 1..128 chars)
+// Fields:
+//   - deviceId: string (required, immutable, 1..128 chars, matches doc ID)
+//   - name: string (required, 1..60 chars) - 기기 표시 이름
+//   - platform: string (required, enum: windows/android/ipad/mac/ios/linux/other)
+//   - online: bool (required) - 온라인 상태
+//   - lastSeen: timestamp (required) - 마지막 접속 시각 (serverTimestamp 호환)
+//   - createdAt: timestamp (required, immutable) - 최초 등록 시각
+//   - userAgent: string (optional, 0..300 chars) - 브라우저/기기 정보
+//
+// Collection: /users/{uid}/signals/{signalId}
+// Document ID: auto-generated or client-provided signalId
+// Fields:
+//   - fromDeviceId: string (required, 1..128 chars) - 송신 기기 ID
+//   - fromDeviceName: string (optional, 0..60 chars) - 송신 기기 이름
+//   - toDeviceId: string (required, 1..128 chars) - 수신 기기 ID
+//   - sessionId: string (required, 1..128 chars) - WebRTC 세션 ID
+//   - type: string (required, enum: offer/answer/ice/bye)
+//   - payload: map (required, size <= 10) - SDP/ICE 등 시그널링 페이로드
+//   - createdAt: timestamp (required) - 생성 시각
+//
+// Collection: /users/{uid}/cloudTransfers/{transferId}
+// Document ID: transferId (string, 1..128 chars)
+// Fields:
+//   - transferId: string (required, 1..128 chars, matches doc ID)
+//   - fromDeviceId: string (required, 1..128 chars) - 송신 기기 ID
+//   - fromDeviceName: string (required, 0..60 chars) - 송신 기기 이름
+//   - toDeviceId: string (required, 1..128 chars) - 수신 기기 ID
+//   - fileName: string (required, 1..255 chars) - 파일명
+//   - fileType: string (required, 0..150 chars) - MIME 타입
+//   - fileSize: int|float (required, > 0 and <= 5368709120) - 파일 크기 (최대 5GB)
+//   - storagePath: string (required, 1..500 chars, scoped to users/{uid}/...)
+//   - downloadUrl: string (required, 1..2048 chars, http/https URL)
+//   - createdAt: timestamp (required) - 생성 시각
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions / 공통 헬퍼 함수
+    // ===============================================================
+
+    // Check if the user is authenticated / 로그인 여부 확인
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path / 본인 UID 소유 여부 확인
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Validate that all required fields exist / 필수 필드 존재 확인
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only allowed fields / 허용되지 않은 추가 필드 차단
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields are not modified on update / 수정 불가 필드 보호
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a required string field's type and length / 문자열 타입 및 길이 검증
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate an optional string field (absent or valid length) / 선택 문자열 필드 검증
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        isValidString(request.resource.data[field], minLen, maxLen);
+    }
+
+    // Validate HTTP/HTTPS URL format and length / URL 형식 및 길이 검증
+    function isValidUrl(url) {
+      return isValidString(url, 1, 2048) &&
+        (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    // Validate that a storage path is scoped to the owner's UID folder
+    // Storage 경로가 본인 UID 폴더(users/{uid}/...) 내부인지 검증
+    function isScopedStoragePath(path, uid) {
+      return isValidString(path, 1, 500) &&
+        path.matches('^users/' + uid + '/.*');
+    }
+
+    // Validate positive file size up to 5GB (5,368,709,120 bytes)
+    // 파일 크기 검증 (0 초과, 최대 5GB)
+    function isValidFileSize(size) {
+      return (size is int || size is float) &&
+        size > 0 &&
+        size <= 5368709120;
+    }
+
+    // ===============================================================
+    // Domain Validators / 도메인별 데이터 검증 함수
+    // ===============================================================
+
+    // Validate device document (used on BOTH create and update)
+    // 기기 정보 문서 검증 (생성/수정 공통 적용)
+    function isValidDevice(data, deviceId) {
+      let requiredFields = [
+        'deviceId',
+        'name',
+        'platform',
+        'online',
+        'lastSeen',
+        'createdAt'
+      ];
+      let allowedFields = [
+        'deviceId',
+        'name',
+        'platform',
+        'online',
+        'lastSeen',
+        'createdAt',
+        'userAgent'
+      ];
+      let validPlatforms = [
+        'windows',
+        'android',
+        'ipad',
+        'mac',
+        'ios',
+        'linux',
+        'other'
+      ];
+
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        isValidString(data.deviceId, 1, 128) &&
+        data.deviceId == deviceId &&
+        isValidString(data.name, 1, 60) &&
+        data.platform is string &&
+        data.platform in validPlatforms &&
+        data.online is bool &&
+        data.lastSeen is timestamp &&
+        data.createdAt is timestamp &&
+        isValidOptionalString('userAgent', 0, 300);
+    }
+
+    // Validate WebRTC signal document (create only)
+    // WebRTC 시그널링 문서 검증 (생성 전용)
+    function isValidSignal(data) {
+      let requiredFields = [
+        'fromDeviceId',
+        'toDeviceId',
+        'sessionId',
+        'type',
+        'payload',
+        'createdAt'
+      ];
+      let allowedFields = [
+        'fromDeviceId',
+        'fromDeviceName',
+        'toDeviceId',
+        'sessionId',
+        'type',
+        'payload',
+        'createdAt'
+      ];
+      let validTypes = ['offer', 'answer', 'ice', 'bye'];
+
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        isValidString(data.fromDeviceId, 1, 128) &&
+        isValidOptionalString('fromDeviceName', 0, 60) &&
+        isValidString(data.toDeviceId, 1, 128) &&
+        isValidString(data.sessionId, 1, 128) &&
+        data.type is string &&
+        data.type in validTypes &&
+        data.payload is map &&
+        data.payload.size() <= 10 &&
+        data.createdAt is timestamp;
+    }
+
+    // Validate cloud transfer fallback notification document (create only)
+    // 클라우드 전송(Storage 폴백) 알림 문서 검증 (생성 전용)
+    function isValidCloudTransfer(data, uid, transferId) {
+      let requiredFields = [
+        'transferId',
+        'fromDeviceId',
+        'fromDeviceName',
+        'toDeviceId',
+        'fileName',
+        'fileType',
+        'fileSize',
+        'storagePath',
+        'downloadUrl',
+        'createdAt'
+      ];
+
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(requiredFields) &&
+        isValidString(data.transferId, 1, 128) &&
+        data.transferId == transferId &&
+        isValidString(data.fromDeviceId, 1, 128) &&
+        isValidString(data.fromDeviceName, 0, 60) &&
+        isValidString(data.toDeviceId, 1, 128) &&
+        isValidString(data.fileName, 1, 255) &&
+        isValidString(data.fileType, 0, 150) &&
+        isValidFileSize(data.fileSize) &&
+        isScopedStoragePath(data.storagePath, uid) &&
+        isValidUrl(data.downloadUrl) &&
+        data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules / 컬렉션별 보안 규칙
+    // ===============================================================
+
+    match /users/{uid} {
+
+      // 1. Registered devices / 등록된 기기 목록
+      // Owner can get, list, create, update, and delete.
+      // 본인 계정만 조회(get/list), 등록, 수정, 삭제 가능
+      match /devices/{deviceId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+          isValidDevice(request.resource.data, deviceId);
+        allow update: if isOwner(uid) &&
+          isValidDevice(request.resource.data, deviceId) &&
+          areImmutableFieldsUnchanged(['deviceId', 'createdAt']);
+        allow delete: if isOwner(uid);
+      }
+
+      // 2. WebRTC signaling messages / WebRTC 시그널링 메시지 (offer/answer/ice/bye)
+      // Owner can get, list, create, and delete. Updates are disallowed.
+      // 본인 계정만 조회(get/list), 생성, 삭제 가능 (수정 차단)
+      match /signals/{signalId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+          isValidSignal(request.resource.data);
+        allow update: if false;
+        allow delete: if isOwner(uid);
+      }
+
+      // 3. Firebase Storage fallback transfer notifications / 클라우드 전송 알림
+      // Owner can get, list, create, and delete. Updates are disallowed.
+      // 본인 계정만 조회(get/list), 생성, 삭제 가능 (수정 차단)
+      match /cloudTransfers/{transferId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+          isValidCloudTransfer(request.resource.data, uid, transferId);
+        allow update: if false;
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny / 기본 전체 차단
+    // ===============================================================
+    // Explicitly deny all read/write access to any other path.
+    // 위에서 명시적으로 허용하지 않은 모든 경로의 접근을 차단합니다.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
