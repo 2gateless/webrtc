@@ -122,15 +122,59 @@ function escapeHtml(str) {
     .replaceAll("'", "&#039;");
 }
 
-function triggerDownload(url, fileName) {
+async function triggerDownload(url, fileName, buttonEl = null) {
   if (!url) return;
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName || "download";
-  a.rel = "noopener";
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => a.remove(), 250);
+  const safeName = fileName || "download";
+
+  // blob:/data: 또는 동일 출처는 바로 다운로드 폴더로 저장
+  const isBlobOrSameOrigin =
+    url.startsWith("blob:") ||
+    url.startsWith("data:") ||
+    url.startsWith(window.location.origin);
+
+  if (isBlobOrSameOrigin) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = safeName;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 250);
+    showToast(`다운로드 폴더에 저장합니다: ${safeName}`, "success");
+    return;
+  }
+
+  // Firebase Storage 등 외부 URL은 Blob으로 받아와 원본 파일명으로 다운로드 폴더에 강제 저장
+  const origText = buttonEl ? buttonEl.textContent : null;
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.textContent = "받는 중...";
+  }
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(objectUrl);
+    }, 1000);
+    showToast(`다운로드 폴더에 저장되었습니다: ${safeName}`, "success");
+  } catch (err) {
+    console.warn("[Download] blob fetch failed, falling back to new tab:", err);
+    window.open(url, "_blank", "noopener");
+    showToast("새 탭에서 열렸습니다. 우클릭 → 다른 이름으로 저장(Ctrl+S)하세요.");
+  } finally {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = origText;
+    }
+  }
 }
 
 // --- Screen Wake Lock (전송 중 화면 꺼짐 방지) ---
@@ -365,6 +409,10 @@ function openPreviewModal(item) {
   el.previewTitle.textContent = item.fileName;
   el.previewDownloadBtn.href = url;
   el.previewDownloadBtn.download = item.fileName;
+  el.previewDownloadBtn.onclick = (e) => {
+    e.preventDefault();
+    triggerDownload(url, item.fileName, el.previewDownloadBtn);
+  };
   el.previewBody.innerHTML = "";
 
   if (category === "image") {
@@ -450,7 +498,7 @@ function renderHistory() {
         }
         ${
           url
-            ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(url)}" download="${escapeHtml(item.fileName)}" target="_blank" rel="noopener">다운로드</a>`
+            ? `<button class="btn btn-primary btn-sm" data-action="download" type="button">다운로드</button>`
             : ""
         }
         <button class="btn btn-ghost btn-sm" data-action="delete" type="button" title="기록 삭제">✕</button>
@@ -462,6 +510,9 @@ function renderHistory() {
     });
     row.querySelector('[data-action="preview"]')?.addEventListener("click", () => {
       openPreviewModal(item);
+    });
+    row.querySelector('[data-action="download"]')?.addEventListener("click", (e) => {
+      triggerDownload(url, item.fileName, e.currentTarget);
     });
     row.querySelector('[data-action="delete"]')?.addEventListener("click", async () => {
       await historyMgr.remove(item.id);
@@ -508,10 +559,14 @@ function renderCloudInbox() {
             ? `<button class="btn btn-outline btn-sm" data-action="preview" type="button">보기</button>`
             : ""
         }
-        <a class="btn btn-primary btn-sm" href="${escapeHtml(f.downloadUrl)}" download="${escapeHtml(f.fileName)}" target="_blank" rel="noopener">다운로드</a>
+        <button class="btn btn-primary btn-sm" data-action="download" type="button">다운로드</button>
         <button class="btn btn-danger btn-sm" data-action="delete" type="button">삭제</button>
       </div>
     `;
+
+    row.querySelector('[data-action="download"]')?.addEventListener("click", (e) => {
+      triggerDownload(f.downloadUrl, f.fileName, e.currentTarget);
+    });
 
     row.querySelector('[data-action="preview"]')?.addEventListener("click", () => {
       openPreviewModal({
