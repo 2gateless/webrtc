@@ -4,7 +4,7 @@
  * - Firebase / Google API / 외부 네트워크 요청은 항상 네트워크로 통과
  */
 
-const CACHE_NAME = "airlocal-v4";
+const CACHE_NAME = "airlocal-v5";
 const APP_SHELL = [
   "./",
   "./index.html",

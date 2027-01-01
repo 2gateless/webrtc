@@ -45,9 +45,7 @@ export class PresenceManager {
   }
 
   async start() {
-    await this.registerOrUpdateOnline(true);
-
-    // 실시간 기기 목록 구독
+    // 1. 실시간 기기 목록 구독을 먼저 시작해 지연 없이 현재 목록을 즉시 표시
     this.unsubscribe = onSnapshot(
       this.devicesRef,
       (snapshot) => {
@@ -69,6 +67,9 @@ export class PresenceManager {
       }
     );
 
+    // 2. 내 기기 온라인 상태를 즉시 등록/갱신 (구독과 병렬 실행)
+    this.registerOrUpdateOnline();
+
     // 주기적 Heartbeat
     this.heartbeatTimer = setInterval(() => {
       if (!this.destroyed && document.visibilityState === "visible") {
@@ -79,50 +80,42 @@ export class PresenceManager {
     // UI상 오프라인 판정 및 "방금 전" 텍스트 갱신
     this.refreshUiTimer = setInterval(() => {
       if (!this.destroyed) this._emit();
-    }, 10_000);
+    }, 5_000);
 
     document.addEventListener("visibilitychange", this._handleVisibility);
+    window.addEventListener("focus", this._handleVisibility);
+    window.addEventListener("pageshow", this._handleVisibility);
+    window.addEventListener("online", this._handleVisibility);
     window.addEventListener("pagehide", this._handlePageHide);
     window.addEventListener("beforeunload", this._handlePageHide);
   }
 
-  async registerOrUpdateOnline(initial = false) {
+  async registerOrUpdateOnline() {
     if (this.destroyed) return;
+    const payload = {
+      deviceId: this.deviceId,
+      name: this.deviceName,
+      platform: this.platform,
+      online: true,
+      lastSeen: serverTimestamp(),
+      userAgent: (navigator.userAgent || "").slice(0, 280),
+    };
     try {
-      const payload = {
-        deviceId: this.deviceId,
-        name: this.deviceName,
-        platform: this.platform,
-        online: true,
-        lastSeen: serverTimestamp(),
-        userAgent: (navigator.userAgent || "").slice(0, 280),
-      };
-      if (initial && !this.createdAtSet) {
-        await setDoc(
-          this.myDeviceRef,
-          {
+      // 기존 문서가 있으면 createdAt(immutable)을 건드리지 않고 즉시 updateDoc
+      await updateDoc(this.myDeviceRef, payload);
+      this.createdAtSet = true;
+    } catch (err) {
+      // 최초 등록이거나 문서가 삭제된 경우에만 createdAt을 포함해 setDoc 생성
+      if (err?.code === "not-found") {
+        try {
+          await setDoc(this.myDeviceRef, {
             ...payload,
             createdAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-        this.createdAtSet = true;
-      } else {
-        await updateDoc(this.myDeviceRef, payload);
-      }
-    } catch (err) {
-      // 문서가 삭제된 상태에서 updateDoc 실패 시 재생성
-      if (err?.code === "not-found") {
-        await setDoc(this.myDeviceRef, {
-          deviceId: this.deviceId,
-          name: this.deviceName,
-          platform: this.platform,
-          online: true,
-          lastSeen: serverTimestamp(),
-          createdAt: serverTimestamp(),
-          userAgent: (navigator.userAgent || "").slice(0, 280),
-        });
-        this.createdAtSet = true;
+          });
+          this.createdAtSet = true;
+        } catch (createErr) {
+          console.warn("[Presence] register create error:", createErr);
+        }
       } else {
         console.warn("[Presence] register/update error:", err);
       }
@@ -130,13 +123,13 @@ export class PresenceManager {
   }
 
   async sendHeartbeat() {
-    await this.registerOrUpdateOnline(false);
+    await this.registerOrUpdateOnline();
   }
 
   async renameDevice(newName) {
     const saved = saveDeviceName(newName);
     this.deviceName = saved;
-    await this.registerOrUpdateOnline(false);
+    await this.registerOrUpdateOnline();
     return saved;
   }
 
@@ -162,7 +155,7 @@ export class PresenceManager {
 
   _handleVisibility() {
     if (document.visibilityState === "visible") {
-      this.registerOrUpdateOnline(false);
+      this.registerOrUpdateOnline();
     }
   }
 
@@ -198,6 +191,9 @@ export class PresenceManager {
     clearInterval(this.heartbeatTimer);
     clearInterval(this.refreshUiTimer);
     document.removeEventListener("visibilitychange", this._handleVisibility);
+    window.removeEventListener("focus", this._handleVisibility);
+    window.removeEventListener("pageshow", this._handleVisibility);
+    window.removeEventListener("online", this._handleVisibility);
     window.removeEventListener("pagehide", this._handlePageHide);
     window.removeEventListener("beforeunload", this._handlePageHide);
     if (this.unsubscribe) {

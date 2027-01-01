@@ -53,8 +53,8 @@ export const WEBRTC_CONFIG = {
  * 기기 온라인 상태 동기화 주기
  */
 export const PRESENCE_CONFIG = {
-  heartbeatIntervalMs: 20_000, // 20초마다 lastSeen 갱신
-  onlineTimeoutMs: 65_000, // 65초 이내 응답이 없으면 오프라인으로 간주
+  heartbeatIntervalMs: 12_000, // 12초마다 lastSeen 갱신
+  onlineTimeoutMs: 35_000, // 35초 이내 응답이 없으면 오프라인으로 간주
 };
 
 /**
