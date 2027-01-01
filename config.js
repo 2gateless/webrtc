@@ -42,11 +42,12 @@ export const WEBRTC_CONFIG = {
     { urls: "stun:stun1.l.google.com:19302" },
     { urls: "stun:stun2.l.google.com:19302" },
   ],
-  // 청크 크기: 64KB ~ 256KB 권장 (사파리/안드로이드 호환성과 속도 균형: 64KB 기본, 고성능은 128KB/256KB)
-  chunkSize: 64 * 1024, // 64KB (안전하고 빠른 기본값, 대용량 PC↔PC는 128KB~256KB 가능)
+  // 청크 크기: 64KB 기본 (수신 측 pc.sctp.maxMessageSize가 더 작으면 자동 하향 조정)
+  chunkSize: 64 * 1024, // 64KB
   // 버퍼 제어 임계치 (DataChannel bufferedAmount 백프레셔 제어)
-  maxBufferedAmount: 4 * 1024 * 1024, // 4MB 이상 쌓이면 일시 대기
-  bufferedAmountLowThreshold: 1 * 1024 * 1024, // 1MB 이하로 내려가면 전송 재개
+  // 2~3MB 파일에서도 백프레셔가 동작하도록 1MB/256KB로 설정
+  maxBufferedAmount: 1 * 1024 * 1024, // 1MB 이상 쌓이면 일시 대기
+  bufferedAmountLowThreshold: 256 * 1024, // 256KB 이하로 내려가면 전송 재개
 };
 
 /**

@@ -137,7 +137,13 @@ export class WebRTCFileManager {
       } else if (type === "ice") {
         await this._handleIce(sessionId, payload);
       } else if (type === "bye") {
-        this._closeSession(sessionId, false);
+        // 수신 중인 파일이 남아 있으면 즉시 끊지 않고 완료 후 정리되도록 지연
+        if (this._hasActiveReceiveForSession(sessionId)) {
+          const peerState = this.peers.get(sessionId);
+          if (peerState) peerState.pendingBye = true;
+        } else {
+          this._closeSession(sessionId, false);
+        }
       }
     } catch (err) {
       console.error("[WebRTC] signal handling error:", type, err);
@@ -161,6 +167,8 @@ export class WebRTCFileManager {
       readyPromise: null,
       resolveReady: null,
       rejectReady: null,
+      pendingAcks: new Map(),
+      pendingBye: false,
     };
 
     peerState.readyPromise = new Promise((resolve, reject) => {
@@ -217,9 +225,13 @@ export class WebRTCFileManager {
       );
     };
 
-    if (!peerState.isSender) {
-      dc.onmessage = (event) => this._handleIncomingMessage(peerState, event.data);
-    }
+    dc.onmessage = (event) => {
+      if (peerState.isSender) {
+        this._handleSenderControlMessage(peerState, event.data);
+      } else {
+        this._handleIncomingMessage(peerState, event.data);
+      }
+    };
   }
 
   async _handleOffer(fromDeviceId, fromDeviceName, sessionId, payload) {
@@ -390,16 +402,24 @@ export class WebRTCFileManager {
     });
 
     try {
+      const ackPromises = [];
       for (const file of files) {
-        await this._sendSingleFile(peerState, file);
+        const ackPromise = await this._sendSingleFile(peerState, file);
+        if (ackPromise) ackPromises.push(ackPromise);
       }
-      // 마지막 버퍼가 모두 전송되도록 잠시 대기 후 정상 종료
+      // 버퍼가 비워지고 수신 측이 모든 파일 수신 완료(ack)를 보낼 때까지 대기 후 종료
       await this._waitForBufferDrain(peerState.dc);
+      if (ackPromises.length > 0) {
+        await Promise.race([
+          Promise.allSettled(ackPromises),
+          new Promise((resolve) => setTimeout(resolve, 60_000)),
+        ]);
+      }
       await this._sendSignal(targetDevice.deviceId, sessionId, "bye", {
         reason: "done",
       }).catch(() => {});
     } finally {
-      setTimeout(() => this._closeSession(sessionId, false), 800);
+      setTimeout(() => this._closeSession(sessionId, false), 1500);
     }
   }
 
@@ -409,8 +429,18 @@ export class WebRTCFileManager {
   async _sendSingleFile(peerState, file) {
     const { dc, remoteDeviceName } = peerState;
     const transferId = generateId();
-    const chunkSize = WEBRTC_CONFIG.chunkSize;
+    const sctpMax = peerState.pc?.sctp?.maxMessageSize;
+    const chunkSize =
+      sctpMax && sctpMax > 0
+        ? Math.min(WEBRTC_CONFIG.chunkSize, Math.max(16 * 1024, Math.floor(sctpMax)))
+        : WEBRTC_CONFIG.chunkSize;
     const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+
+    let resolveAck = null;
+    const ackPromise = new Promise((resolve) => {
+      resolveAck = resolve;
+    });
+    peerState.pendingAcks.set(transferId, resolveAck);
 
     this.activeTransferCount++;
     this._updateActiveCount();
@@ -493,7 +523,10 @@ export class WebRTCFileManager {
       );
 
       emit(file.size, "done");
+      return ackPromise;
     } catch (err) {
+      peerState.pendingAcks.delete(transferId);
+      resolveAck?.();
       emit(0, "error", err.message);
       throw err;
     } finally {
@@ -634,12 +667,43 @@ export class WebRTCFileManager {
     });
   }
 
+  _hasActiveReceiveForSession(sessionId) {
+    for (const rx of this.receives.values()) {
+      if (rx.sessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  _handleSenderControlMessage(peerState, data) {
+    if (typeof data !== "string") return;
+    try {
+      const msg = JSON.parse(data);
+      if (msg.kind === "ack" && msg.transferId) {
+        const resolver = peerState.pendingAcks.get(msg.transferId);
+        if (resolver) {
+          peerState.pendingAcks.delete(msg.transferId);
+          resolver();
+        }
+      }
+    } catch (err) {
+      console.warn("[WebRTC] sender control parse warning:", err);
+    }
+  }
+
   _finalizeReceive(transferId) {
     const rx = this.receives.get(transferId);
     if (!rx) return;
     this.receives.delete(transferId);
     this.activeTransferCount = Math.max(0, this.activeTransferCount - 1);
     this._updateActiveCount();
+
+    // 송신 측에 수신 완료 ACK 전송 (송신 측이 너무 일찍 연결을 끊지 않도록 방지)
+    const peerState = this.peers.get(rx.sessionId);
+    if (peerState?.dc && peerState.dc.readyState === "open") {
+      try {
+        peerState.dc.send(JSON.stringify({ kind: "ack", transferId }));
+      } catch {}
+    }
 
     const blob = new Blob(rx.chunks, { type: rx.fileType });
     rx.chunks = []; // 메모리 해제
@@ -657,12 +721,37 @@ export class WebRTCFileManager {
       blob,
       timestamp: Date.now(),
     });
+
+    // 수신 완료 전에 bye 신호가 먼저 왔다면 모든 파일 수신 후 안전하게 세션 정리
+    if (peerState?.pendingBye && !this._hasActiveReceiveForSession(rx.sessionId)) {
+      setTimeout(() => this._closeSession(rx.sessionId, false), 500);
+    }
   }
 
   _closeSession(sessionId, notifyRemote = false) {
     const peerState = this.peers.get(sessionId);
     if (!peerState) return;
     this.peers.delete(sessionId);
+
+    // 송신 측 대기 중인 ACK 모두 해제
+    for (const resolver of peerState.pendingAcks.values()) {
+      resolver();
+    }
+    peerState.pendingAcks.clear();
+
+    // 수신 중이던 파일이 있으면 멈춘 상태로 방치하지 않고 오류로 정리
+    for (const [transferId, rx] of Array.from(this.receives.entries())) {
+      if (rx.sessionId === sessionId) {
+        this.receives.delete(transferId);
+        rx.chunks = [];
+        this.activeTransferCount = Math.max(0, this.activeTransferCount - 1);
+        this._emitReceiveProgress(
+          rx,
+          "error",
+          "연결이 중단되어 수신이 완료되지 않았습니다. 다시 전송해 주세요."
+        );
+      }
+    }
 
     if (notifyRemote) {
       this._sendSignal(peerState.remoteDeviceId, sessionId, "bye", {
