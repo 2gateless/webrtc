@@ -216,6 +216,9 @@ export class WebRTCFileManager {
 
     dc.onclose = () => {
       this._updateActiveCount();
+      if (this.peers.has(peerState.sessionId)) {
+        this._closeSession(peerState.sessionId, false);
+      }
     };
 
     dc.onerror = (err) => {
@@ -535,7 +538,7 @@ export class WebRTCFileManager {
     }
   }
 
-  _waitForBufferLow(dc) {
+  _waitForBufferLow(dc, startedAt = Date.now(), lastAmount = dc.bufferedAmount) {
     return new Promise((resolve, reject) => {
       if (dc.readyState !== "open") {
         reject(new Error("데이터 채널이 닫혔습니다."));
@@ -555,14 +558,31 @@ export class WebRTCFileManager {
         resolve();
       };
       const onLow = () => done();
-      // 구형 사파리 등 bufferedamountlow 미발생 대비 폴백 타이머
+      // 구형 사파리 등 bufferedamountlow 미발생 대비 폴백 타이머 + 15초 정체 감지
       const timer = setTimeout(() => {
-        if (dc.bufferedAmount <= WEBRTC_CONFIG.maxBufferedAmount) {
-          done();
-        } else {
+        if (dc.readyState !== "open") {
           dc.removeEventListener("bufferedamountlow", onLow);
-          this._waitForBufferLow(dc).then(resolve, reject);
+          reject(new Error("전송 중 데이터 채널이 닫혔습니다."));
+          return;
         }
+        const cur = dc.bufferedAmount;
+        if (cur <= WEBRTC_CONFIG.maxBufferedAmount) {
+          done();
+          return;
+        }
+        const progressed = cur < lastAmount;
+        const nextStart = progressed ? Date.now() : startedAt;
+        if (Date.now() - nextStart > 15_000) {
+          dc.removeEventListener("bufferedamountlow", onLow);
+          reject(
+            new Error(
+              "전송 버퍼가 15초 이상 비워지지 않아 중단되었습니다. (클라우드 모드로 다시 보내 보세요)"
+            )
+          );
+          return;
+        }
+        dc.removeEventListener("bufferedamountlow", onLow);
+        this._waitForBufferLow(dc, nextStart, cur).then(resolve, reject);
       }, 60);
 
       dc.addEventListener("bufferedamountlow", onLow);
@@ -610,11 +630,13 @@ export class WebRTCFileManager {
             receivedBytes: 0,
             startTime: performance.now(),
             lastEmitTime: 0,
+            stallTimer: null,
           };
           peerState.currentReceiveId = msg.transferId;
           this.receives.set(msg.transferId, rx);
           this.activeTransferCount++;
           this._updateActiveCount();
+          this._resetReceiveStallTimer(rx);
           this._emitReceiveProgress(rx, "transferring");
         } else if (msg.kind === "done") {
           this._finalizeReceive(msg.transferId);
@@ -633,6 +655,7 @@ export class WebRTCFileManager {
     const buffer = data instanceof ArrayBuffer ? data : data.buffer;
     rx.chunks.push(buffer);
     rx.receivedBytes += buffer.byteLength;
+    this._resetReceiveStallTimer(rx);
 
     const now = performance.now();
     if (now - rx.lastEmitTime > 120 || rx.receivedBytes >= rx.fileSize) {
@@ -690,9 +713,26 @@ export class WebRTCFileManager {
     }
   }
 
+  _resetReceiveStallTimer(rx) {
+    clearTimeout(rx.stallTimer);
+    rx.stallTimer = setTimeout(() => {
+      if (!this.receives.has(rx.transferId)) return;
+      this.receives.delete(rx.transferId);
+      rx.chunks = [];
+      this.activeTransferCount = Math.max(0, this.activeTransferCount - 1);
+      this._updateActiveCount();
+      this._emitReceiveProgress(
+        rx,
+        "error",
+        "수신이 15초 이상 정체되어 중단되었습니다. (클라우드 모드를 이용해 보세요)"
+      );
+    }, 15_000);
+  }
+
   _finalizeReceive(transferId) {
     const rx = this.receives.get(transferId);
     if (!rx) return;
+    clearTimeout(rx.stallTimer);
     this.receives.delete(transferId);
     this.activeTransferCount = Math.max(0, this.activeTransferCount - 1);
     this._updateActiveCount();
@@ -742,6 +782,7 @@ export class WebRTCFileManager {
     // 수신 중이던 파일이 있으면 멈춘 상태로 방치하지 않고 오류로 정리
     for (const [transferId, rx] of Array.from(this.receives.entries())) {
       if (rx.sessionId === sessionId) {
+        clearTimeout(rx.stallTimer);
         this.receives.delete(transferId);
         rx.chunks = [];
         this.activeTransferCount = Math.max(0, this.activeTransferCount - 1);
