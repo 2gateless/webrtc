@@ -58,6 +58,7 @@ export class HistoryManager {
             fileSize: row.fileSize,
             timestamp: row.timestamp,
             persisted: true,
+            hasBlob: Boolean(row.blob),
             objectUrl: row.blob ? URL.createObjectURL(row.blob) : null,
             downloadUrl: row.downloadUrl || null,
           }));
@@ -98,6 +99,7 @@ export class HistoryManager {
       fileSize,
       timestamp,
       persisted: Boolean(canPersist),
+      hasBlob: Boolean(blob),
       objectUrl,
       downloadUrl,
     };
@@ -158,6 +160,32 @@ export class HistoryManager {
       const tx = db.transaction(STORE_NAME, "readwrite");
       tx.objectStore(STORE_NAME).clear();
     } catch {}
+  }
+
+  async getBlob(id) {
+    if (!id) return null;
+    const item = this.items.find((i) => i.id === id);
+    const db = await this.dbPromise;
+    if (db) {
+      const fromDb = await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE_NAME, "readonly");
+          const req = tx.objectStore(STORE_NAME).get(id);
+          req.onsuccess = () => resolve(req.result?.blob || null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      if (fromDb) return fromDb;
+    }
+    if (item?.objectUrl) {
+      try {
+        const res = await fetch(item.objectUrl);
+        if (res.ok) return await res.blob();
+      } catch {}
+    }
+    return null;
   }
 
   async _deleteFromDb(id) {

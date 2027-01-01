@@ -31,6 +31,10 @@ import { PresenceManager } from "./presence.js";
 import { WebRTCFileManager } from "./webrtc.js";
 import { CloudTransferManager } from "./storage-fallback.js";
 import { HistoryManager } from "./history.js";
+import { createZipBlob } from "./zip.js";
+
+const BATCH_WAIT_MS = 1100;
+const SEQUENTIAL_DOWNLOAD_DELAY_MS = 700;
 
 // --- DOM 참조 ---
 const el = {
@@ -69,7 +73,14 @@ const el = {
   cloudInboxList: document.getElementById("cloudInboxList"),
 
   historyList: document.getElementById("historyList"),
+  downloadAllHistoryBtn: document.getElementById("downloadAllHistoryBtn"),
   clearHistoryBtn: document.getElementById("clearHistoryBtn"),
+
+  batchDownloadBanner: document.getElementById("batchDownloadBanner"),
+  batchDownloadTitle: document.getElementById("batchDownloadTitle"),
+  batchZipBtn: document.getElementById("batchZipBtn"),
+  batchSeqBtn: document.getElementById("batchSeqBtn"),
+  batchDismissBtn: document.getElementById("batchDismissBtn"),
 
   previewModal: document.getElementById("previewModal"),
   previewTitle: document.getElementById("previewTitle"),
@@ -95,6 +106,10 @@ const state = {
   cloudFiles: [],
   cloudMode: false,
   wakeLock: null,
+  recentReceivedBatch: [],
+  batchTimer: null,
+  batchActive: false,
+  batchFlushed: false,
 };
 
 let presenceMgr = null;
@@ -122,9 +137,45 @@ function escapeHtml(str) {
     .replaceAll("'", "&#039;");
 }
 
-async function triggerDownload(url, fileName, buttonEl = null) {
+function makeZipFileName(count) {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+  return `AirLocal_${stamp}_${count}files.zip`;
+}
+
+function clickAnchorDownload(url, fileName, revokeAfterMs = 0) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName || "download";
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    if (revokeAfterMs > 0) {
+      URL.revokeObjectURL(url);
+    }
+  }, Math.max(2000, revokeAfterMs));
+}
+
+async function triggerDownload(url, fileName, buttonEl = null, options = {}) {
   if (!url) return;
+  const { silent = false, historyId = null } = options;
   const safeName = fileName || "download";
+
+  // 기록에 저장된 Blob이 있으면 새 Object URL로 안전하게 다운로드
+  if (historyId) {
+    const blob = await historyMgr.getBlob(historyId);
+    if (blob) {
+      const freshUrl = URL.createObjectURL(blob);
+      clickAnchorDownload(freshUrl, safeName, 15000);
+      if (!silent) {
+        showToast(`다운로드 요청: ${safeName}`, "success");
+      }
+      return;
+    }
+  }
 
   // blob:/data: 또는 동일 출처는 바로 다운로드 폴더로 저장
   const isBlobOrSameOrigin =
@@ -133,14 +184,10 @@ async function triggerDownload(url, fileName, buttonEl = null) {
     url.startsWith(window.location.origin);
 
   if (isBlobOrSameOrigin) {
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = safeName;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => a.remove(), 250);
-    showToast(`다운로드 폴더에 저장합니다: ${safeName}`, "success");
+    clickAnchorDownload(url, safeName);
+    if (!silent) {
+      showToast(`다운로드 요청: ${safeName}`, "success");
+    }
     return;
   }
 
@@ -155,26 +202,152 @@ async function triggerDownload(url, fileName, buttonEl = null) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
     const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = safeName;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-      a.remove();
-      URL.revokeObjectURL(objectUrl);
-    }, 1000);
-    showToast(`다운로드 폴더에 저장되었습니다: ${safeName}`, "success");
+    clickAnchorDownload(objectUrl, safeName, 15000);
+    if (!silent) {
+      showToast(`다운로드 요청: ${safeName}`, "success");
+    }
   } catch (err) {
     console.warn("[Download] blob fetch failed, falling back to new tab:", err);
     window.open(url, "_blank", "noopener");
-    showToast("새 탭에서 열렸습니다. 우클릭 → 다른 이름으로 저장(Ctrl+S)하세요.");
+    if (!silent) {
+      showToast("새 탭에서 열렸습니다. 우클릭 → 다른 이름으로 저장(Ctrl+S)하세요.");
+    }
   } finally {
     if (buttonEl) {
       buttonEl.disabled = false;
       buttonEl.textContent = origText;
     }
   }
+}
+
+async function downloadItemsAsZip(items, buttonEl = null) {
+  const validItems = (items || []).filter((i) => i && (i.hasBlob || i.objectUrl || i.downloadUrl));
+  if (validItems.length === 0) {
+    showToast("ZIP으로 묶을 파일이 없습니다.", "error");
+    return false;
+  }
+
+  const origText = buttonEl ? buttonEl.textContent : null;
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.textContent = "ZIP 생성 중...";
+  }
+
+  try {
+    const zipEntries = [];
+    for (const item of validItems) {
+      let blob = await historyMgr.getBlob(item.id);
+      if (!blob && item.downloadUrl) {
+        const res = await fetch(item.downloadUrl);
+        if (res.ok) blob = await res.blob();
+      }
+      if (blob) {
+        zipEntries.push({ name: item.fileName, blob });
+      }
+    }
+
+    if (zipEntries.length === 0) {
+      showToast("저장할 파일 데이터를 불러오지 못했습니다.", "error");
+      return false;
+    }
+
+    const zipBlob = await createZipBlob(zipEntries);
+    const zipName = makeZipFileName(zipEntries.length);
+    const zipUrl = URL.createObjectURL(zipBlob);
+    clickAnchorDownload(zipUrl, zipName, 30000);
+    showToast(`${zipEntries.length}개 파일을 ZIP으로 다운로드합니다: ${zipName}`, "success");
+    return true;
+  } catch (err) {
+    console.error("[ZIP] create failed:", err);
+    showToast(`ZIP 생성 실패: ${err.message}`, "error");
+    return false;
+  } finally {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = origText;
+    }
+  }
+}
+
+async function downloadItemsSequentially(items, buttonEl = null) {
+  const validItems = (items || []).filter((i) => i && (i.hasBlob || i.objectUrl || i.downloadUrl));
+  if (validItems.length === 0) return;
+
+  const origText = buttonEl ? buttonEl.textContent : null;
+  if (buttonEl) {
+    buttonEl.disabled = true;
+  }
+
+  try {
+    showToast(`${validItems.length}개 파일을 순차 다운로드합니다. 주소창의 "여러 파일 허용"을 확인하세요.`);
+    for (let i = 0; i < validItems.length; i++) {
+      const item = validItems[i];
+      if (buttonEl) {
+        buttonEl.textContent = `저장 중 (${i + 1}/${validItems.length})`;
+      }
+      await triggerDownload(
+        item.objectUrl || item.downloadUrl,
+        item.fileName,
+        null,
+        { silent: true, historyId: item.id }
+      );
+      if (i < validItems.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, SEQUENTIAL_DOWNLOAD_DELAY_MS));
+      }
+    }
+    showToast(`순차 다운로드 요청 완료 (${validItems.length}개)`, "success");
+  } finally {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = origText;
+    }
+  }
+}
+
+function updateBatchBanner() {
+  const count = state.recentReceivedBatch.length;
+  if (count >= 2 && state.batchActive) {
+    el.batchDownloadTitle.textContent = `${count}개 파일 수신 완료 — 한 번에 저장하기`;
+    el.batchZipBtn.textContent = `📦 ${count}개 ZIP으로 한 번에 저장`;
+    el.batchDownloadBanner.classList.remove("hidden");
+  } else {
+    el.batchDownloadBanner.classList.add("hidden");
+  }
+}
+
+function scheduleBatchDownload() {
+  clearTimeout(state.batchTimer);
+  state.batchTimer = setTimeout(async () => {
+    // 아직 수신 중인 전송이 남아 있으면 잠시 더 대기
+    if (webrtcMgr && webrtcMgr.activeTransferCount > 0) {
+      scheduleBatchDownload();
+      return;
+    }
+
+    const batch = state.recentReceivedBatch.slice();
+    if (batch.length === 0) return;
+
+    if (batch.length === 1) {
+      const single = batch[0];
+      state.recentReceivedBatch = [];
+      state.batchActive = false;
+      updateBatchBanner();
+      if (el.autoDownloadCheck.checked && (single.hasBlob || single.objectUrl)) {
+        await triggerDownload(single.objectUrl, single.fileName, null, {
+          historyId: single.id,
+        });
+      }
+      return;
+    }
+
+    // 2개 이상 수신된 경우: 배너 표시 + 자동 다운로드 켜져 있으면 ZIP 한 개로 저장
+    state.batchActive = true;
+    state.batchFlushed = true;
+    updateBatchBanner();
+    if (el.autoDownloadCheck.checked) {
+      await downloadItemsAsZip(batch, el.batchZipBtn);
+    }
+  }, BATCH_WAIT_MS);
 }
 
 // --- Screen Wake Lock (전송 중 화면 꺼짐 방지) ---
@@ -411,7 +584,9 @@ function openPreviewModal(item) {
   el.previewDownloadBtn.download = item.fileName;
   el.previewDownloadBtn.onclick = (e) => {
     e.preventDefault();
-    triggerDownload(url, item.fileName, el.previewDownloadBtn);
+    triggerDownload(url, item.fileName, el.previewDownloadBtn, {
+      historyId: item.id,
+    });
   };
   el.previewBody.innerHTML = "";
 
@@ -450,9 +625,20 @@ function renderHistory() {
   el.historyList.innerHTML = "";
 
   if (items.length === 0) {
+    el.downloadAllHistoryBtn.classList.add("hidden");
     el.historyList.innerHTML =
       '<p class="empty-state muted">아직 주고받은 파일이 없습니다.</p>';
     return;
+  }
+
+  const receivedDownloadable = items.filter(
+    (i) => i.direction === "received" && (i.hasBlob || i.objectUrl || i.downloadUrl)
+  );
+  if (receivedDownloadable.length >= 2) {
+    el.downloadAllHistoryBtn.textContent = `📦 받은 파일 ZIP 저장 (${receivedDownloadable.length})`;
+    el.downloadAllHistoryBtn.classList.remove("hidden");
+  } else {
+    el.downloadAllHistoryBtn.classList.add("hidden");
   }
 
   items.forEach((item) => {
@@ -512,7 +698,9 @@ function renderHistory() {
       openPreviewModal(item);
     });
     row.querySelector('[data-action="download"]')?.addEventListener("click", (e) => {
-      triggerDownload(url, item.fileName, e.currentTarget);
+      triggerDownload(url, item.fileName, e.currentTarget, {
+        historyId: item.id,
+      });
     });
     row.querySelector('[data-action="delete"]')?.addEventListener("click", async () => {
       await historyMgr.remove(item.id);
@@ -727,9 +915,16 @@ async function startSession(user) {
       const saved = await historyMgr.add(received);
       renderHistory();
       showToast(`파일 수신 완료: ${received.fileName}`, "success");
-      if (el.autoDownloadCheck.checked && saved.objectUrl) {
-        triggerDownload(saved.objectUrl, saved.fileName);
+      if (state.batchFlushed) {
+        state.recentReceivedBatch = [];
+        state.batchFlushed = false;
       }
+      state.recentReceivedBatch.push(saved);
+      if (state.recentReceivedBatch.length >= 2) {
+        state.batchActive = true;
+        updateBatchBanner();
+      }
+      scheduleBatchDownload();
     },
     onStatusChange: ({ activeTransfers }) => {
       setWakeLock(activeTransfers > 0);
@@ -771,6 +966,11 @@ async function stopSession() {
   state.selectedDeviceIds.clear();
   state.transfers.clear();
   state.cloudFiles = [];
+  clearTimeout(state.batchTimer);
+  state.recentReceivedBatch = [];
+  state.batchActive = false;
+  state.batchFlushed = false;
+  updateBatchBanner();
   setWakeLock(false);
 
   el.mainScreen.classList.add("hidden");
@@ -892,6 +1092,28 @@ function bindEvents() {
       }
     }
     renderTransfers();
+  });
+
+  // 여러 파일 일괄 다운로드 배너 버튼
+  el.batchZipBtn.addEventListener("click", async () => {
+    await downloadItemsAsZip(state.recentReceivedBatch, el.batchZipBtn);
+  });
+  el.batchSeqBtn.addEventListener("click", async () => {
+    await downloadItemsSequentially(state.recentReceivedBatch, el.batchSeqBtn);
+  });
+  el.batchDismissBtn.addEventListener("click", () => {
+    clearTimeout(state.batchTimer);
+    state.recentReceivedBatch = [];
+    state.batchActive = false;
+    updateBatchBanner();
+  });
+
+  // 기록 내 받은 파일 전체 ZIP 저장
+  el.downloadAllHistoryBtn.addEventListener("click", async () => {
+    const received = historyMgr.items.filter(
+      (i) => i.direction === "received" && (i.hasBlob || i.objectUrl || i.downloadUrl)
+    );
+    await downloadItemsAsZip(received, el.downloadAllHistoryBtn);
   });
 
   // 기록 비우기

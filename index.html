@@ -192,6 +192,19 @@
           <div id="cloudInboxList" class="history-list"></div>
         </section>
 
+        <!-- 여러 파일 수신 시 한 번에 저장 배너 -->
+        <section id="batchDownloadBanner" class="card batch-banner hidden" role="status">
+          <div class="batch-banner-text">
+            <strong id="batchDownloadTitle">여러 파일 수신 완료</strong>
+            <p class="muted small">브라우저가 여러 파일 자동 다운로드를 차단할 수 있어 ZIP 한 개로 묶어 저장하는 것이 안전합니다.</p>
+          </div>
+          <div class="batch-banner-actions">
+            <button id="batchZipBtn" class="btn btn-primary btn-sm" type="button">📦 ZIP으로 한 번에 저장</button>
+            <button id="batchSeqBtn" class="btn btn-outline btn-sm" type="button">개별 순차 저장</button>
+            <button id="batchDismissBtn" class="btn btn-ghost btn-sm" type="button" title="닫기">✕</button>
+          </div>
+        </section>
+
         <!-- 최근 주고받은 파일 기록 -->
         <section class="card">
           <div class="section-header">
@@ -199,9 +212,14 @@
               <h2>최근 주고받은 파일</h2>
               <p class="muted small">사진 썸네일 · MP4 인라인 재생 · PDF 보기/다운로드</p>
             </div>
-            <button id="clearHistoryBtn" class="btn btn-ghost btn-sm" type="button">
-              기록 비우기
-            </button>
+            <div class="section-actions">
+              <button id="downloadAllHistoryBtn" class="btn btn-outline btn-sm hidden" type="button">
+                📦 받은 파일 ZIP 저장
+              </button>
+              <button id="clearHistoryBtn" class="btn btn-ghost btn-sm" type="button">
+                기록 비우기
+              </button>
+            </div>
           </div>
           <div id="historyList" class="history-list">
             <p class="empty-state muted">아직 주고받은 파일이 없습니다.</p>
